@@ -295,7 +295,8 @@ class MeetBot {
         'div[jsname="E2E3Fd"]'
       ];
 
-      await this.page.waitForSelector(inCallSelectors.join(','), { timeout: 180000 });
+      // Aguardar até estar dentro da sala ou até completar 1 hora (3.600.000 ms)
+      await this.page.waitForSelector(inCallSelectors.join(','), { timeout: 3600000 });
 
       this.wasAdmitted = true;
       this.state = 'in_call';
