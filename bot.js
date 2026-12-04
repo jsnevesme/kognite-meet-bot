@@ -283,22 +283,76 @@ class MeetBot {
         } catch (e) {}
       }
 
-      console.log(`[MeetBot] Solicitação enviada! Aguardando confirmação de entrada na sala...`);
+      console.log(`[MeetBot] Solicitação enviada! Aguardando admissão real na sala por até 10 minutos...`);
 
-      // Aguardar até estar dentro da sala (detectando a barra de controles inferior ou botão de sair)
-      const inCallSelectors = [
-        'button[aria-label*="chamada" i]',
-        'button[aria-label*="call" i]',
-        'button[aria-label*="sair" i]',
-        'button[aria-label*="leave" i]',
-        'button[jsname="r8qRAd"]',
-        'div[jsname="E2E3Fd"]'
-      ];
+      const admissionTimeoutMs = Number(process.env.WAIT_ADMISSION_TIMEOUT_MS || 10 * 60 * 1000);
+      const waitStartedAt = Date.now();
+      let admitted = false;
+      let admissionFailureReason = '';
 
-      // Aguardar até estar dentro da sala ou até completar 1 hora (3.600.000 ms)
-      await this.page.waitForSelector(inCallSelectors.join(','), { timeout: 3600000 });
+      while (Date.now() - waitStartedAt < admissionTimeoutMs) {
+        if (this.isStopping || !this.isRunning || !this.page || this.page.isClosed()) {
+          admissionFailureReason = 'Sessão do navegador encerrada durante espera.';
+          break;
+        }
+
+        const check = await this.page.evaluate(() => {
+          const text = (document.body ? document.body.innerText : '') || '';
+          const lower = text.toLowerCase();
+
+          const inLobby =
+            lower.includes('pedindo para participar') ||
+            lower.includes('asking to be let in') ||
+            lower.includes('aguardando alguém permitir') ||
+            lower.includes('waiting for someone to let you in');
+
+          const rejectedOrEnded =
+            lower.includes('ninguém respondeu') ||
+            lower.includes('no one responded') ||
+            lower.includes('você não pode participar') ||
+            lower.includes("you can't join this call") ||
+            lower.includes('a reunião terminou') ||
+            lower.includes('meeting ended');
+
+          const leaveBtn = document.querySelector(
+            'button[aria-label*="Sair da chamada" i], button[aria-label*="Leave call" i]'
+          );
+          const inCallControl = document.querySelector(
+            '[data-participant-id], [data-requested-participant-id], button[aria-label*="Ativar legendas" i], button[aria-label*="Turn on captions" i]'
+          );
+
+          return {
+            inLobby,
+            rejectedOrEnded,
+            hasLeaveBtn: Boolean(leaveBtn),
+            hasInCallControl: Boolean(inCallControl),
+          };
+        });
+
+        if (check.rejectedOrEnded) {
+          admissionFailureReason = 'Chamada encerrada ou pedido expirado sem ninguém entrar na sala.';
+          break;
+        }
+
+        if (!check.inLobby && check.hasLeaveBtn && check.hasInCallControl) {
+          admitted = true;
+          break;
+        }
+
+        await this.page.waitForTimeout(2000);
+      }
+
+      if (!admitted) {
+        this.wasAdmitted = false;
+        this.admissionFailureReason =
+          admissionFailureReason || 'Ninguém entrou ou aceitou o bot na sala após 10 minutos de espera.';
+        console.log(`[MeetBot] ${this.admissionFailureReason} Saindo sem criar arquivos.`);
+        await this.stop();
+        return;
+      }
 
       this.wasAdmitted = true;
+      this.startTime = new Date();
       this.state = 'in_call';
       console.log(`[MeetBot] >>> ADMITIDO NA SALA COM SUCESSO! Iniciando captura de áudio e legendas.`);
 
@@ -555,9 +609,12 @@ class MeetBot {
     console.log(`• Participantes detectados: ${Array.from(this.speakersSet).join(', ') || 'Nenhum'}`);
     console.log(`• Linhas de transcrição: ${this.transcriptEntries.length}`);
 
-    // 4. Enviar payload para o webhook do n8n SOMENTE se foi admitido e tiver dados gravados
-    const hasData = this.transcriptEntries.length > 0 || (audioBase64 && audioSize > 1024);
-    if (this.wasAdmitted && hasData) {
+    // 4. Enviar payload completo para o webhook do n8n SOMENTE se foi admitido e houve participação real
+    const hasRealMeetingData =
+      this.wasAdmitted &&
+      (this.transcriptEntries.length > 0 || (this.speakersSet.size > 0 && durationSeconds >= 20 && audioBase64 && audioSize > 1024));
+
+    if (hasRealMeetingData) {
       await this.sendToN8n({
         title: this.title,
         meetingUrl: this.meetingUrl,
@@ -570,7 +627,15 @@ class MeetBot {
         audioBase64: audioBase64
       });
     } else {
-      console.log(`[MeetBot] Reunião não admitida ou sem áudio/legendas capturadas. Envio para n8n ignorado.`);
+      console.log(`[MeetBot] Reunião não admitida ou ninguém entrou na sala. Nenhum arquivo será salvo; enviando apenas aviso.`);
+      await this.sendToN8n({
+        event: 'MEET_NO_ONE_ENTERED',
+        notAdmitted: true,
+        title: this.title,
+        meetingUrl: this.meetingUrl,
+        reason: this.admissionFailureReason || 'Ninguém entrou na sala em 10 minutos.',
+        durationSeconds: durationSeconds
+      });
     }
 
     this.isRunning = false;
