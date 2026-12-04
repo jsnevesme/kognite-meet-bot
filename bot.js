@@ -669,7 +669,7 @@ class MeetBot {
           const tmpWebm = `/tmp/raw_${id}.webm`;
           const tmpMp3 = `/tmp/audio_${id}.mp3`;
           fs.writeFileSync(tmpWebm, rawBuffer);
-          execSync(`ffmpeg -y -i "${tmpWebm}" -vn -ar 44100 -ac 1 -b:a 128k "${tmpMp3}"`, { stdio: 'ignore' });
+          execSync(`ffmpeg -y -i "${tmpWebm}" -vn -ar 16000 -ac 1 -b:a 24k "${tmpMp3}"`, { stdio: 'ignore' });
           if (fs.existsSync(tmpMp3)) {
             finalBuffer = fs.readFileSync(tmpMp3);
             finalFilename = `Reuniao_${new Date().toISOString().replace(/[:.]/g, '-')}.mp3`;
@@ -691,7 +691,7 @@ class MeetBot {
           headers: form.getHeaders(),
           maxContentLength: Infinity,
           maxBodyLength: Infinity,
-          timeout: 60000
+          timeout: 180000
         });
         console.log(`[MeetBot] n8n respondeu com status:`, res.status);
       } else {
