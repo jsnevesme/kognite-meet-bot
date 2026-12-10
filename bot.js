@@ -10,7 +10,9 @@ const path = require('path');
 class MeetBot {
   constructor(options = {}) {
     this.meetingUrl = options.meetingUrl;
-    this.title = options.title || 'Reunião Kognite';
+    this.isTeams = options.provider === 'teams' || /teams\.(microsoft|live)\.com/i.test(this.meetingUrl || '');
+    this.provider = this.isTeams ? 'teams' : 'google_meet';
+    this.title = options.title || (this.isTeams ? 'Reunião Microsoft Teams' : 'Reunião Kognite');
     this.botName = options.botName || 'Kognite Bot';
     this.webhookUrl = options.webhookUrl || process.env.N8N_WEBHOOK_URL || 'https://n8n.kognite.io/webhook/meet-recording-finished';
     this.browser = null;
@@ -26,9 +28,9 @@ class MeetBot {
     this.state = 'initialized'; // initialized, launching, navigating, joining, in_call, completed, failed
     this.lastError = null;
 
-    // Extrair código da reunião (ex: xoz-bvyh-zqm)
+    // Extrair código da reunião (Google Meet ou Teams)
     const match = (this.meetingUrl || '').match(/meet\.google\.com\/([a-z0-9-]+)/i);
-    this.meetingCode = match ? match[1] : '';
+    this.meetingCode = match ? match[1] : (this.isTeams ? 'teams-meeting' : '');
 
     // Carregar imagem de avatar para a câmera virtual animada
     const avatarPath = path.join(__dirname, 'avatar.jpg');
@@ -154,10 +156,35 @@ class MeetBot {
       });
 
       this.state = 'navigating';
-      console.log(`[MeetBot] Passo 3: Navegando para a chamada: ${this.meetingUrl}`);
+      console.log(`[MeetBot] Passo 3: Navegando para a chamada (${this.provider}): ${this.meetingUrl}`);
       await this.page.goto(this.meetingUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-      await this.page.waitForTimeout(3000);
+      await this.page.waitForTimeout(3500);
       console.log(`[MeetBot] URL carregada: ${this.page.url()}`);
+
+      // Se for Microsoft Teams, clicar em "Continuar neste navegador" caso a tela de launcher apareça
+      if (this.isTeams) {
+        const teamsWebSelectors = [
+          'button[data-tid="joinOnWeb"]',
+          'a[data-tid="joinOnWeb"]',
+          'button:has-text("Continuar neste navegador")',
+          'a:has-text("Continuar neste navegador")',
+          'button:has-text("Continue on this browser")',
+          'a:has-text("Continue on this browser")',
+          'button:has-text("Ingressar na Web")',
+          'button:has-text("Join on the web instead")'
+        ];
+        for (const sel of teamsWebSelectors) {
+          try {
+            const webBtn = await this.page.$(sel);
+            if (webBtn && await webBtn.isVisible()) {
+              console.log(`[MeetBot][Teams] Clicando para abrir no navegador: ${sel}`);
+              await webBtn.click();
+              await this.page.waitForTimeout(5000);
+              break;
+            }
+          } catch (e) {}
+        }
+      }
 
       // Tratar possíveis popups de cookies ou termos do Google
       try {
@@ -183,23 +210,33 @@ class MeetBot {
       }
 
       // PASSO 4: Microfone e Câmera 100% DESLIGADOS (apenas a foto de perfil do Kognite Bot visível)
-      try {
-        await this.page.keyboard.down('Control');
-        await this.page.keyboard.press('d'); // Silenciar microfone
-        await this.page.keyboard.press('e'); // Desligar câmera
-        await this.page.keyboard.up('Control');
-        console.log(`[MeetBot] Atalhos Ctrl+D e Ctrl+E enviados para desligar mic e câmera.`);
-      } catch (err) {
-        console.warn(`[MeetBot] Erro ao enviar atalhos de mic/cam:`, err.message);
+      if (!this.isTeams) {
+        try {
+          await this.page.keyboard.down('Control');
+          await this.page.keyboard.press('d'); // Silenciar microfone
+          await this.page.keyboard.press('e'); // Desligar câmera
+          await this.page.keyboard.up('Control');
+          console.log(`[MeetBot] Atalhos Ctrl+D e Ctrl+E enviados para desligar mic e câmera.`);
+        } catch (err) {
+          console.warn(`[MeetBot] Erro ao enviar atalhos de mic/cam:`, err.message);
+        }
       }
 
       try {
-        const turnOffMic = await this.page.$('button[aria-label*="desativar microfone" i], button[aria-label*="turn off microphone" i]');
+        const turnOffMic = await this.page.$(
+          this.isTeams
+            ? '[data-tid="toggle-mute"][aria-checked="true"], button[aria-label*="Ativar mudo" i], button[aria-label*="Mute" i]'
+            : 'button[aria-label*="desativar microfone" i], button[aria-label*="turn off microphone" i]'
+        );
         if (turnOffMic && await turnOffMic.isVisible()) {
           await turnOffMic.click();
           console.log('[MeetBot] Microfone desativado via clique no botão.');
         }
-        const turnOffCam = await this.page.$('button[aria-label*="desativar câmera" i], button[aria-label*="turn off camera" i]');
+        const turnOffCam = await this.page.$(
+          this.isTeams
+            ? '[data-tid="toggle-video"][aria-checked="true"], button[aria-label*="Desativar câmera" i], button[aria-label*="Turn camera off" i]'
+            : 'button[aria-label*="desativar câmera" i], button[aria-label*="turn off camera" i]'
+        );
         if (turnOffCam && await turnOffCam.isVisible()) {
           await turnOffCam.click();
           console.log('[MeetBot] Câmera desativada via clique no botão.');
@@ -229,6 +266,9 @@ class MeetBot {
 
       // PASSO 5: Preencher nome do bot ("Kognite Bot") se campo de nome for solicitado
       const nameInputSelectors = [
+        'input[data-tid="prejoin-display-name-input"]',
+        'input[placeholder*="Digite seu nome" i]',
+        'input[placeholder*="Type your name" i]',
         'input[placeholder*="nome" i]',
         'input[aria-label*="nome" i]',
         'input[placeholder*="name" i]',
@@ -249,14 +289,21 @@ class MeetBot {
 
       // PASSO 6: Clicar no botão para entrar na chamada ("Participar agora" ou "Pedir para participar")
       this.state = 'joining';
-      const joinSelectors = [
-        'button:has-text("Participar agora")',
-        'button:has-text("Pedir para participar")',
-        'button:has-text("Join now")',
-        'button:has-text("Ask to join")',
-        'button[jsname="Qx7uuf"]',
-        'button[jsname="CQylAd"]'
-      ];
+      const joinSelectors = this.isTeams
+        ? [
+            'button[data-tid="prejoin-join-button"]',
+            'button:has-text("Ingressar agora")',
+            'button:has-text("Join now")',
+            'button:has-text("Participar agora")'
+          ]
+        : [
+            'button:has-text("Participar agora")',
+            'button:has-text("Pedir para participar")',
+            'button:has-text("Join now")',
+            'button:has-text("Ask to join")',
+            'button[jsname="Qx7uuf"]',
+            'button[jsname="CQylAd"]'
+          ];
 
       let clickedJoin = false;
       for (const sel of joinSelectors) {
@@ -296,7 +343,7 @@ class MeetBot {
           break;
         }
 
-        const check = await this.page.evaluate(() => {
+        const check = await this.page.evaluate((isTeamsMode) => {
           const text = (document.body ? document.body.innerText : '') || '';
           const lower = text.toLowerCase();
 
@@ -304,7 +351,12 @@ class MeetBot {
             lower.includes('pedindo para participar') ||
             lower.includes('asking to be let in') ||
             lower.includes('aguardando alguém permitir') ||
-            lower.includes('waiting for someone to let you in');
+            lower.includes('waiting for someone to let you in') ||
+            lower.includes('aguardando no lobby') ||
+            lower.includes('waiting in the lobby') ||
+            lower.includes('alguém na reunião deve permitir') ||
+            lower.includes('someone in the meeting should let you in') ||
+            lower.includes('avisaremos as pessoas na reunião');
 
           const rejectedOrEnded =
             lower.includes('ninguém respondeu') ||
@@ -312,7 +364,24 @@ class MeetBot {
             lower.includes('você não pode participar') ||
             lower.includes("you can't join this call") ||
             lower.includes('a reunião terminou') ||
-            lower.includes('meeting ended');
+            lower.includes('a reunião foi encerrada') ||
+            lower.includes('meeting ended') ||
+            lower.includes('meeting has ended');
+
+          if (isTeamsMode) {
+            const teamsLeaveBtn = document.querySelector(
+              'button#hangup-button, button[data-tid="call-hangup"], button[aria-label*="Sair" i], button[aria-label*="Leave" i]'
+            );
+            const teamsInCall = document.querySelector(
+              '[data-tid="calling-roster-button"], [data-tid="more-button"], [data-tid="video-tile"], [data-tid="participant-tile"]'
+            );
+            return {
+              inLobby,
+              rejectedOrEnded,
+              hasLeaveBtn: Boolean(teamsLeaveBtn),
+              hasInCallControl: Boolean(teamsInCall),
+            };
+          }
 
           const leaveBtn = document.querySelector(
             'button[aria-label*="Sair da chamada" i], button[aria-label*="Leave call" i]'
@@ -327,7 +396,7 @@ class MeetBot {
             hasLeaveBtn: Boolean(leaveBtn),
             hasInCallControl: Boolean(inCallControl),
           };
-        });
+        }, this.isTeams);
 
         if (check.rejectedOrEnded) {
           admissionFailureReason = 'Chamada encerrada ou pedido expirado sem ninguém entrar na sala.';
@@ -383,12 +452,14 @@ class MeetBot {
 
       // 2. Injetar Capturador de Legendas DOM e Gravação de Áudio via MediaRecorder
       await this.page.evaluate(async () => {
-        // Observador de Legendas
+        // Observador de Legendas (Google Meet + Microsoft Teams)
         const observer = new MutationObserver(() => {
-          const captionNodes = document.querySelectorAll('div[jscontroller="D1tHje"], div[jsname="YSxPsd"], .iTTPOb, [role="region"][aria-label*="Legendas" i], [role="region"][aria-label*="Captions" i]');
+          const captionNodes = document.querySelectorAll(
+            'div[jscontroller="D1tHje"], div[jsname="YSxPsd"], .iTTPOb, [role="region"][aria-label*="Legendas" i], [role="region"][aria-label*="Captions" i], [data-tid="closed-caption-renderer-wrapper"], [data-tid="closed-caption-text"]'
+          );
           captionNodes.forEach(node => {
-            const speakerEl = node.querySelector('.zsMVvd, .jxFHg, [jsname="r4nke"]');
-            const textEl = node.querySelector('.iTTPOb, [jsname="tgaKEf"]');
+            const speakerEl = node.querySelector('.zsMVvd, .jxFHg, [jsname="r4nke"], [data-tid="author"]');
+            const textEl = node.querySelector('.iTTPOb, [jsname="tgaKEf"], [data-tid="closed-caption-text"]');
             const speaker = speakerEl ? speakerEl.innerText : 'Participante';
             const text = textEl ? textEl.innerText : (node.innerText || '');
             if (text && text.trim().length > 0) {
@@ -399,7 +470,7 @@ class MeetBot {
 
         observer.observe(document.body, { childList: true, subtree: true });
 
-        // Inicializar MediaRecorder capturando os elementos <audio> remotos
+        // Inicializar MediaRecorder capturando os elementos <audio> e <video> remotos (Meet + Teams)
         try {
           const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
           if (audioCtx.state === 'suspended') {
@@ -416,11 +487,13 @@ class MeetBot {
           osc.start();
 
           const attachAudios = () => {
-            document.querySelectorAll('audio').forEach(audio => {
-              if (audio.srcObject && !audio._kogniteAttached) {
-                audio._kogniteAttached = true;
+            document.querySelectorAll('audio, video').forEach(mediaEl => {
+              if (mediaEl.srcObject && !mediaEl._kogniteAttached) {
+                const tracks = typeof mediaEl.srcObject.getAudioTracks === 'function' ? mediaEl.srcObject.getAudioTracks() : [];
+                if (tracks.length === 0) return;
+                mediaEl._kogniteAttached = true;
                 try {
-                  const source = audioCtx.createMediaStreamSource(audio.srcObject);
+                  const source = audioCtx.createMediaStreamSource(mediaEl.srcObject);
                   source.connect(destination);
                 } catch (e) {}
               }
@@ -472,31 +545,46 @@ class MeetBot {
         }
 
         // Verificar se a chamada foi encerrada ou se o bot ficou sozinho na sala
-        const statusCheck = await this.page.evaluate(() => {
+        const statusCheck = await this.page.evaluate((isTeamsMode) => {
           const bodyText = document.body ? document.body.innerText : '';
+          const lower = bodyText.toLowerCase();
           const ended = (
-            bodyText.includes('Você saiu da reunião') ||
-            bodyText.includes('Você foi removido') ||
-            bodyText.includes('A reunião terminou') ||
-            bodyText.includes('You left the meeting') ||
-            bodyText.includes('Meeting ended')
+            lower.includes('você saiu da reunião') ||
+            lower.includes('você foi removido') ||
+            lower.includes('a reunião terminou') ||
+            lower.includes('a reunião foi encerrada') ||
+            lower.includes('a chamada foi encerrada') ||
+            lower.includes('qualidade da chamada') ||
+            lower.includes('how was the call quality') ||
+            lower.includes('you left the meeting') ||
+            lower.includes('you were removed') ||
+            lower.includes('meeting ended') ||
+            lower.includes('call ended')
           );
 
           // Contar participantes e extrair nomes reais dos participantes na sala
           let count = 2;
           const names = [];
-          const tiles = document.querySelectorAll('[data-participant-id], [data-requested-participant-id]');
+          const tiles = document.querySelectorAll(
+            isTeamsMode
+              ? '[data-tid="video-tile"], [data-tid="participant-tile"], [data-tid="roster-participant"]'
+              : '[data-participant-id], [data-requested-participant-id]'
+          );
           if (tiles.length > 0) {
             count = tiles.length;
             tiles.forEach(tile => {
-              const nameEl = tile.querySelector('[data-self-name], .zWGUib, .XEazBc, span[dir="auto"]');
-              const rawName = (nameEl ? nameEl.innerText : tile.getAttribute('data-self-name') || '').trim();
+              const nameEl = tile.querySelector('[data-self-name], .zWGUib, .XEazBc, span[dir="auto"], [data-tid="participant-name"]');
+              const rawName = (nameEl ? nameEl.innerText : tile.getAttribute('data-self-name') || tile.getAttribute('aria-label') || '').trim();
               if (rawName && !rawName.toLowerCase().includes('kognite bot') && !rawName.toLowerCase().includes('você')) {
                 names.push(rawName.split('\n')[0].trim());
               }
             });
           }
-          const badge = document.querySelector('.uGOf1d, [aria-label*="Mostrar todos" i], [aria-label*="Show everyone" i]');
+          const badge = document.querySelector(
+            isTeamsMode
+              ? '[data-tid="calling-roster-button"], button[aria-label*="Pessoas" i], button[aria-label*="People" i]'
+              : '.uGOf1d, [aria-label*="Mostrar todos" i], [aria-label*="Show everyone" i]'
+          );
           if (badge) {
             const m = (badge.innerText || badge.getAttribute('aria-label') || '').match(/\d+/);
             if (m) {
@@ -505,7 +593,7 @@ class MeetBot {
             }
           }
           return { ended, count, names };
-        });
+        }, this.isTeams);
 
         if (Array.isArray(statusCheck.names)) {
           statusCheck.names.forEach(n => {
@@ -612,7 +700,7 @@ class MeetBot {
     // 4. Enviar payload completo para o webhook do n8n SOMENTE se foi admitido e houve participação real
     const hasRealMeetingData =
       this.wasAdmitted &&
-      (this.transcriptEntries.length > 0 || (this.speakersSet.size > 0 && durationSeconds >= 20 && audioBase64 && audioSize > 1024));
+      (this.transcriptEntries.length > 0 || (durationSeconds >= 20 && audioBase64 && audioSize > 1024));
 
     if (hasRealMeetingData) {
       await this.sendToN8n({

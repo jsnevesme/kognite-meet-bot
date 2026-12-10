@@ -76,6 +76,7 @@ app.get('/status', (req, res) => {
   const durationSeconds = Math.round((new Date() - currentBot.startTime) / 1000);
   res.json({
     active: true,
+    provider: currentBot.provider,
     title: currentBot.title,
     meeting_url: currentBot.meetingUrl,
     duration_seconds: durationSeconds,
@@ -86,14 +87,18 @@ app.get('/status', (req, res) => {
 });
 
 app.post('/join', async (req, res) => {
-  const { meetingUrl, url, title, botName, webhookUrl } = req.body;
-  const targetUrl = meetingUrl || url;
+  const { meetingUrl, url, title, botName, webhookUrl, provider } = req.body;
+  const targetUrl = String(meetingUrl || url || '').trim();
+  const isGoogleMeet = /https?:\/\/meet\.google\.com\//i.test(targetUrl);
+  const isTeams = /https?:\/\/teams\.(microsoft|live)\.com\//i.test(targetUrl);
 
-  if (!targetUrl || !targetUrl.includes('meet.google.com')) {
+  if (!targetUrl || (!isGoogleMeet && !isTeams)) {
     return res.status(400).json({
-      error: 'É necessário fornecer um link válido do Google Meet (ex: https://meet.google.com/abc-defg-hij).'
+      error: 'É necessário fornecer um link válido do Google Meet ou Microsoft Teams (ex: https://meet.google.com/... ou https://teams.microsoft.com/...).'
     });
   }
+
+  const resolvedProvider = provider === 'teams' || isTeams ? 'teams' : 'google_meet';
 
   if (currentBot && currentBot.isRunning) {
     return res.status(409).json({
@@ -103,11 +108,12 @@ app.post('/join', async (req, res) => {
     });
   }
 
-  console.log(`[Server] Recebida solicitação de entrada na reunião: ${targetUrl}`);
+  console.log(`[Server] Recebida solicitação de entrada (${resolvedProvider}) na reunião: ${targetUrl}`);
 
   const bot = new MeetBot({
     meetingUrl: targetUrl,
-    title: title || 'Reunião Kognite',
+    provider: resolvedProvider,
+    title: title || (resolvedProvider === 'teams' ? 'Reunião Microsoft Teams' : 'Reunião Kognite'),
     botName: botName || 'Kognite Bot',
     webhookUrl: webhookUrl || process.env.N8N_WEBHOOK_URL || 'https://n8n.kognite.io/webhook/meet-recording-finished'
   });
@@ -121,7 +127,8 @@ app.post('/join', async (req, res) => {
 
   res.json({
     success: true,
-    message: `Bot "${bot.botName}" acionado para entrar no Google Meet!`,
+    provider: resolvedProvider,
+    message: `Bot "${bot.botName}" acionado para entrar no ${resolvedProvider === 'teams' ? 'Microsoft Teams' : 'Google Meet'}!`,
     meetingUrl: targetUrl,
     title: bot.title
   });
